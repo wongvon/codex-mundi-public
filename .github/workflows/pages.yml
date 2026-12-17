@@ -1,43 +1,214 @@
 name: Publish CODEX MUNDI
 on:
   workflow_dispatch:
+  repository_dispatch:
+    types: [codex-publication]
+  push:
+    branches: [main]
+    paths: ['orbis-release.zip', '.github/workflows/pages.yml']
+  schedule:
+    - cron: '7,17,27,37,47,57 * * * *'
 permissions:
   contents: read
   pages: write
   id-token: write
-concurrency: pages
+concurrency:
+  group: pages
+  cancel-in-progress: false
 jobs:
   publish:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/configure-pages@v5
-      - name: Verify public-only release and extract
+      - name: Synchronize existing public archive
+        id: sync
+        env:
+          PAGES_URL: ${{ github.event.repository.owner.login }}.github.io/${{ github.event.repository.name }}
         run: |
           python3 - <<'PY'
-          import json, zipfile
-          expected = {'.nojekyll','index.html','app.js','style.css','static-archive.js','media/coral-portrait.webp','media/mundi-atlas.webp','media/mundi-globe-poster.webp','media/mundi-globe.mp4','snapshot/overview.json','snapshot/entities.json','snapshot/articles.json'}
-          forbidden = {'excerpt','evidence','citationSources','claims','quotes','concordance','version','versions','facts','paragraph_id','source_start','source_end','corpus','paragraphs_raw'}
-          def verify(obj):
-              if isinstance(obj, dict):
-                  assert not forbidden.intersection(obj), 'Private field found'
-                  for value in obj.values(): verify(value)
-              elif isinstance(obj, list):
-                  for value in obj: verify(value)
-          with zipfile.ZipFile('orbis-release.zip') as z:
-              assert z.testzip() is None, 'Invalid archive'
-              names = z.namelist()
-              assert len(names) == len(expected) and set(names) == expected, 'Unexpected file or missing public asset'
-              for name in names:
-                  if name.endswith('.json'): verify(json.loads(z.read(name)))
-              assert json.loads(z.read('snapshot/overview.json'))['isOwner'] is False
+          import hashlib, json, os, re, urllib.request, zipfile, difflib, concurrent.futures
+          from pathlib import Path
+          from urllib.parse import urlencode
+          def check(ok, msg='Invalid public schema'):
+              if not ok: raise ValueError(msg)
+          def obj(x, required, optional=()):
+              check(type(x) is dict and set(required)<=x.keys()<=set(required)|set(optional))
+          def string(x, limit=60000):
+              check(type(x) is str and len(x)<=limit)
+          def ident(x):
+              string(x, 128); check(bool(re.fullmatch(r'[A-Za-z0-9_-]+', x)))
+          def integer(x): check(type(x) is int)
+          def array(x, f):
+              check(type(x) is list and len(x)<=50000)
+              for v in x: f(v)
+          forbidden={'excerpt','evidence','citations','citationsources','claims','quotes','concordance','versions','facts','paragraph_id','source_start','source_end','corpus','paragraphs_raw','draft','drafts','raw','manuscript'}
+          def private_keys(x):
+              if isinstance(x, dict):
+                  check(not forbidden.intersection(k.lower() for k in x), 'Private field found')
+                  for v in x.values(): private_keys(v)
+              elif isinstance(x, list):
+                  for v in x: private_keys(v)
+          def image(x):
+              # V7 static media only. New portraits require a reviewed media release.
+              check(x in ('', './media/coral-portrait.webp'), 'Unreviewed portrait URL')
+          def attributes(x):
+              check(type(x) is dict and len(x)<=200)
+              for k,v in x.items(): string(k,200); string(v)
+          fields={
+              'category':{'order':integer,'parent':ident,'summary':string},
+              'type':{'order':integer,'summary':string},
+              'entity':{'type':ident,'categories':lambda x:array(x,ident),'aliases':lambda x:array(x,string),'summary':string,'biography':string,'attributes':attributes,'portrait':image},
+              'relation':{'from':ident,'to':ident,'uncertain':lambda x:check(type(x) is bool),'timeline':string,'start':string,'end':string},
+              'timeline':{'order':integer,'date':string,'timeline':string,'entity':ident,'summary':string},
+          }
+          def record(x):
+              obj(x,('id','kind','name','status','revision','updated','data'))
+              ident(x['id']); string(x['name'],500); string(x['status'],100); integer(x['revision']); string(x['updated'],100)
+              check(x['kind'] in fields); f=fields[x['kind']]; obj(x['data'],(),f.keys())
+              for k,v in x['data'].items(): f[k](v)
+          def para(x): obj(x,('text',)); string(x['text'])
+          def section(x):
+              obj(x,('id','title','level','paragraphs')); ident(x['id']); string(x['title'],500); check(x['level'] in (2,3)); array(x['paragraphs'],para)
+          def info(x): obj(x,('label','value')); string(x['label'],500); string(x['value'])
+          def timeline(x): obj(x,('label',)); string(x['label'])
+          def relation(x):
+              obj(x,('label',),('entity',)); string(x['label']);
+              if 'entity' in x: ident(x['entity'])
+          def article(x):
+              obj(x,('article',)); a=x['article']; obj(a,('lead','sections','infobox','timeline','relations','profile'),('portrait',))
+              obj(a['profile'],('name',)); string(a['profile']['name'],500)
+              for k,f in [('lead',para),('sections',section),('infobox',info),('timeline',timeline),('relations',relation)]: array(a[k],f)
+              if 'portrait' in a: image(a['portrait'])
+          def validate(p):
+              obj(p,('schema','edition','approval','complete','overview','entities','articles'))
+              check(p['schema']=='codex-mundi.public-edition.v1' and p['approval']=='existing-public-api' and p['complete'] is True,'Incomplete public snapshot')
+              string(p['edition'],200); check(bool(p['edition']))
+              private_keys(p)
+              o,e,a=p['overview'],p['entities'],p['articles']; obj(o,('isOwner','records')); check(o['isOwner'] is False)
+              array(o['records'],record); ids={r['id']:r for r in o['records']}; check(len(ids)==len(o['records']),'Duplicate record ID')
+              check(type(e) is dict and type(a) is dict and len(e)>0,'Empty public edition')
+              check(set(e)=={r['id'] for r in o['records'] if r['kind']=='entity'},'Incomplete entity snapshot')
+              for k,r in e.items():
+                  record(r); check(k==r['id'] and r['kind']=='entity'); check(all(r['data'].get(x)==ids[k]['data'].get(x) for x in ('type','categories','aliases')),'Overview/entity mismatch')
+                  check(isinstance(r['data'].get('aliases'),list),'Missing aliases')
+              check(set(a)<=set(e),'Orphan article')
+              for v in a.values(): article(v)
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          def fetch(url,limit=12*1024*1024):
+              req=urllib.request.Request(url,headers={'Accept':'application/json','Cache-Control':'no-cache','User-Agent':'CODEX-MUNDI-public-sync/1'})
+              with opener.open(req,timeout=45) as r:
+                  check(r.status==200 and r.headers.get_content_type()=='application/json','Invalid response')
+                  data=r.read(limit+1); check(len(data)<=limit,'Snapshot too large')
+              return json.loads(data)
+          # Fixed anonymous GET endpoints only. Never request raw/read/quotes or owner APIs.
+          origin='https://codex-mundi-archive.neighborlydahlia3.chatgpt.site'
+          def api(route, **params):
+              check(route in ('overview','record','semantic/article'))
+              return fetch(origin+'/api/'+route+('?' + urlencode(params) if params else ''))
+          def text_only(x):
+              string(x); return x
+          def portrait(x):
+              if x in ('/media/coral-portrait.webp','./media/coral-portrait.webp'): return './media/coral-portrait.webp'
+              check(not x, 'New portrait needs local asset support'); return ''
+          def project_record(r):
+              check(type(r) is dict and type(r.get('data')) is dict)
+              check(r['kind'] in fields)
+              out={k:r[k] for k in ('id','kind','name','status','revision','updated')}
+              d={k:v for k,v in r['data'].items() if k in fields[r['kind']] and k!='biography'}
+              if 'categories' in d: d['categories']=[x for x in d['categories'] if x!='texts']
+              if 'portrait' in d: d['portrait']=portrait(d['portrait'])
+              out['data']=d; record(out); return out
+          def overview(o):
+              check(type(o) is dict and o.get('isOwner') is False and type(o.get('records')) is list,'Anonymous archive unavailable')
+              return {'isOwner':False,'records':[project_record(r) for r in o['records'] if r.get('kind') in fields and r.get('id')!='texts' and not r.get('data',{}).get('archived')]}
+          archive=Path('orbis-release.zip')
+          expected={'.nojekyll','index.html','app.js','style.css','static-archive.js','media/coral-portrait.webp','media/mundi-atlas.webp','media/mundi-globe-poster.webp','media/mundi-globe.mp4','snapshot/overview.json','snapshot/entities.json','snapshot/articles.json'}
+          with zipfile.ZipFile(archive) as z:
+              check(z.testzip() is None and len(z.namelist())==len(expected) and set(z.namelist())==expected,'Unexpected V7 release files')
+              for n in expected:
+                  if n.endswith('.json'): private_keys(json.loads(z.read(n)))
+              baseline=json.loads(z.read('snapshot/articles.json'))
               z.extractall('dist')
+          # Preserve the earlier V7 redaction by matching a digest, not embedding the source text.
+          redactions={}
+          for s in baseline.get('coral',{}).get('article',{}).get('sections',[]):
+              if s.get('id')=='europe' and len(s['paragraphs'])>2:
+                  redactions['d276316d6c886c62b54dc8faa499459868e4ed5026687c692b5b5a60d74b70a5']=s['paragraphs'][2]['text']
+          def excerpts(x):
+              if isinstance(x,dict):
+                  for k,v in x.items():
+                      if k=='excerpt' and isinstance(v,str) and 30<=len(v)<=6000: yield v
+                      elif isinstance(v,(dict,list)): yield from excerpts(v)
+              elif isinstance(x,list):
+                  for v in x: yield from excerpts(v)
+          def project_article(row):
+              if row is None: return None
+              check(type(row) is dict and not any(k in row for k in ('draft','drafts')) and type(row.get('article')) is dict,'Unexpected article payload')
+              a=row['article']; known=set(excerpts(a))
+              def clean(t):
+                  string(t)
+                  h=hashlib.sha256(t.encode()).hexdigest()
+                  if h in redactions: return redactions[h]
+                  # Strip long verbatim matches to evidence returned with this article, not the corpus.
+                  spans=[]
+                  for q in known:
+                      if len(t)<30: break
+                      if q in t:
+                          i=t.find(q); spans.append((i,i+len(q))); continue
+                      if len(q)>len(t)*4+1000: continue
+                      for m in difflib.SequenceMatcher(None,t,q,autojunk=False).get_matching_blocks():
+                          if m.size>=45: spans.append((m.a,m.a+m.size))
+                  merged=[]
+                  for i,j in sorted(spans):
+                      if merged and i<=merged[-1][1]: merged[-1]=(merged[-1][0],max(j,merged[-1][1]))
+                      else: merged.append((i,j))
+                  for i,j in reversed(merged): t=t[:i]+'〔原文略〕'+t[j:]
+                  return t
+              def rows(k):
+                  v=a.get(k,[]); check(type(v) is list); return v
+              def par(x): return {'text':clean(x['text'])}
+              def sec(x): return {'id':x['id'],'title':clean(x['title']),'level':x['level'],'paragraphs':[par(v) for v in x['paragraphs']]}
+              def rel(x): return {'label':clean(x['label']),**({'entity':x['entity']} if x.get('entity') else {})}
+              result={'lead':[par(x) for x in rows('lead')],'sections':[sec(x) for x in rows('sections')],'infobox':[{'label':clean(x['label']),'value':clean(x['value'])} for x in rows('infobox')],'timeline':[{'label':clean(x['label'])} for x in rows('timeline')],'relations':[rel(x) for x in rows('relations')],'profile':{'name':clean(a['profile']['name'])}}
+              if a.get('portrait'): result['portrait']=portrait(a['portrait'])
+              out={'article':result}; article(out); return out
+          o=overview(api('overview')); entities={}; articles={}
+          ids=[r['id'] for r in o['records'] if r['kind']=='entity']; check(len(ids)>0)
+          def get_entity(i):
+              d=project_record(api('record',id=i)); check(d['id']==i and d['kind']=='entity')
+              return i,d,project_article(api('semantic/article',entity=i))
+          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+              for i,d,a in pool.map(get_entity,ids):
+                  entities[i]=d
+                  if a is not None: articles[i]=a
+          check(overview(api('overview'))==o,'Archive changed during sync; retry next run')
+          p={'schema':'codex-mundi.public-edition.v1','edition':'automatic','approval':'existing-public-api','complete':True,'overview':o,'entities':entities,'articles':articles}
+          validate(p)
+          digest=hashlib.sha256(archive.read_bytes()+json.dumps({k:p[k] for k in ('overview','entities','articles')},sort_keys=True,ensure_ascii=False,separators=(',',':')).encode()).hexdigest()
+          previous=None
+          try: previous=fetch('https://'+os.environ['PAGES_URL']+'/snapshot/release.json',65536)
+          except Exception: pass
+          changed=not isinstance(previous,dict) or previous.get('digest')!=digest
+          if changed:
+              for k in ('overview','entities','articles'):
+                  Path('dist/snapshot/'+k+'.json').write_text(json.dumps(p[k],ensure_ascii=False,separators=(',',':')),encoding='utf-8')
+              Path('dist/snapshot/release.json').write_text(json.dumps({'digest':digest,'edition':p['edition']},ensure_ascii=False),encoding='utf-8')
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f: f.write('changed='+str(changed).lower()+'\n')
+          print('Public snapshot validated. Deployment required:',changed)
           PY
       - uses: actions/upload-pages-artifact@v3
+        if: steps.sync.outputs.changed == 'true'
         with:
           path: dist
       - uses: actions/deploy-pages@v4
+        if: steps.sync.outputs.changed == 'true'
         id: deploy
