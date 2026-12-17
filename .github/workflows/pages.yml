@@ -1,0 +1,43 @@
+name: Publish CODEX MUNDI
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency: pages
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+      - name: Verify public-only release and extract
+        run: |
+          python3 - <<'PY'
+          import json, zipfile
+          expected = {'.nojekyll','index.html','app.js','style.css','static-archive.js','media/coral-portrait.webp','media/mundi-atlas.webp','media/mundi-globe-poster.webp','media/mundi-globe.mp4','snapshot/overview.json','snapshot/entities.json','snapshot/articles.json'}
+          forbidden = {'excerpt','evidence','citationSources','claims','quotes','concordance','version','versions','facts','paragraph_id','source_start','source_end','corpus','paragraphs_raw'}
+          def verify(obj):
+              if isinstance(obj, dict):
+                  assert not forbidden.intersection(obj), 'Private field found'
+                  for value in obj.values(): verify(value)
+              elif isinstance(obj, list):
+                  for value in obj: verify(value)
+          with zipfile.ZipFile('orbis-release.zip') as z:
+              assert z.testzip() is None, 'Invalid archive'
+              names = z.namelist()
+              assert len(names) == len(expected) and set(names) == expected, 'Unexpected file or missing public asset'
+              for name in names:
+                  if name.endswith('.json'): verify(json.loads(z.read(name)))
+              assert json.loads(z.read('snapshot/overview.json'))['isOwner'] is False
+              z.extractall('dist')
+          PY
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+      - uses: actions/deploy-pages@v4
+        id: deploy
