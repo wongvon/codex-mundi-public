@@ -56,8 +56,7 @@ jobs:
               elif isinstance(x, list):
                   for v in x: private_keys(v)
           def image(x):
-              # V7 static media only. New portraits require a reviewed media release.
-              check(x in ('', './media/coral-portrait.webp'), 'Unreviewed portrait URL')
+              check(x in ('', './media/coral-portrait.webp') or (type(x) is str and bool(re.fullmatch(r'\./media/scriptorium/[0-9a-f]{64}\.(png|jpg|webp|gif)',x))), 'Invalid published portrait URL')
           def attributes(x):
               check(type(x) is dict and len(x)<=200)
               for k,v in x.items(): string(k,200); string(v)
@@ -116,9 +115,28 @@ jobs:
               return fetch(origin+'/api/'+route+('?' + urlencode(params) if params else ''))
           def text_only(x):
               string(x); return x
+          portrait_cache={}
+          import threading
+          portrait_lock=threading.Lock()
           def portrait(x):
               if x in ('/media/coral-portrait.webp','./media/coral-portrait.webp'): return './media/coral-portrait.webp'
-              check(not x, 'New portrait needs local asset support'); return ''
+              if not x: return ''
+              check(type(x) is str and bool(re.fullmatch(r'/media/scriptorium/[0-9a-f]{64}',x)), 'Invalid published portrait path')
+              with portrait_lock:
+                  if x in portrait_cache: return portrait_cache[x]
+                  req=urllib.request.Request(origin+x,headers={'Accept':'image/*','User-Agent':'CODEX-MUNDI-public-sync/1'})
+                  with opener.open(req,timeout=45) as r:
+                      ext={'image/png':'png','image/jpeg':'jpg','image/webp':'webp','image/gif':'gif'}.get(r.headers.get_content_type())
+                      check(r.status==200 and ext is not None,'Invalid published portrait response')
+                      blob=r.read()
+                  check(bool(blob),'Empty published portrait')
+                  dest='media/scriptorium/'+x.rsplit('/',1)[-1]+'.'+ext
+                  target=Path('dist')/dest
+                  target.parent.mkdir(parents=True,exist_ok=True)
+                  target.write_bytes(blob)
+                  portrait_cache[x]='./'+dest
+                  print('Synced portrait:',dest)
+                  return portrait_cache[x]
           def project_record(r):
               check(type(r) is dict and type(r.get('data')) is dict)
               check(r['kind'] in fields)
