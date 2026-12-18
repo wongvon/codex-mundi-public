@@ -162,6 +162,15 @@ jobs:
           html=index.read_text(encoding="utf-8")
           check("</body>" in html,"Missing page body")
           index.write_text(html.replace("</body>",'<script defer src="./person-cards.js?v=portrait-sync-2"></script></body>'),encoding="utf-8")
+          # Keep detail pages and portrait cards on the same fresh public snapshot.
+          static=Path('dist/static-archive.js')
+          source=static.read_text(encoding='utf-8')
+          old="fetch(new URL('./snapshot/'+name+'.json',import.meta.url))"
+          assert old in source, 'Public snapshot cache patch anchor missing'
+          static.write_text(source.replace(old,"fetch(new URL('./snapshot/'+name+'.json?t='+Date.now(),import.meta.url),{cache:'no-store'})"),encoding='utf-8')
+          app=Path('dist/app.js')
+          app.write_text(app.read_text(encoding='utf-8').replace("'./static-archive.js'","'./static-archive.js?v=portrait-sync-3'"),encoding='utf-8')
+          index.write_text(index.read_text(encoding='utf-8').replace('./app.js?v=7','./app.js?v=portrait-sync-3'),encoding='utf-8')
           # Preserve the earlier V7 redaction by matching a digest, not embedding the source text.
           redactions={}
           for s in baseline.get('coral',{}).get('article',{}).get('sections',[]):
